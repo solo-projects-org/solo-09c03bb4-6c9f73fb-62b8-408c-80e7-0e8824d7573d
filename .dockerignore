@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.git/
+data/
+tests/
+scripts/
+README.md
+requests.http
+pytest.ini

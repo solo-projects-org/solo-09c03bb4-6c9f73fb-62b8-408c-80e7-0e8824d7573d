@@ -1,0 +1,12 @@
+services:
+  pier-api:
+    build: .
+    container_name: pier-coexceedance-api
+    ports:
+      - "8000:8000"
+    volumes:
+      # Local files simulating the two piers' daily archives.
+      - ./data:/data:ro
+    environment:
+      DATA_DIR: /data
+    restart: unless-stopped

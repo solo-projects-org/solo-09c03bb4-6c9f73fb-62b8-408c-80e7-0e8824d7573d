@@ -1,0 +1,25 @@
+### 可直接在 IDE REST 客户端或 curl 中试跑（DAY_START=1796112000, 2026-12-06T00:00:00Z）
+
+### 健康检查
+GET http://localhost:8000/health
+
+### 1. 确认同秒超振（00:30:00Z，实测 7.5 / 6.5）
+GET http://localhost:8000/query?start_sec=1796112000&end_sec=1796115600&threshold=5&page_budget=10
+
+### 2. 未发生：上界即可排除，零开页
+GET http://localhost:8000/query?start_sec=1796119200&end_sec=1796122800&threshold=5&page_budget=5
+
+### 3. 证据不足：预算只够开 1 页
+GET http://localhost:8000/query?start_sec=1796130000&end_sec=1796133600&threshold=5&page_budget=1
+
+### 4. 摘要不符页回退上界
+GET http://localhost:8000/query?start_sec=1796130000&end_sec=1796133600&threshold=5&page_budget=10
+
+### 5. 缺页回退上界
+GET http://localhost:8000/query?start_sec=1796133600&end_sec=1796137200&threshold=5&page_budget=10
+
+### 6. 非法窗口（400）
+GET http://localhost:8000/query?start_sec=1796112001&end_sec=1796112000&threshold=5&page_budget=1
+
+### 7. 预算非法（422）
+GET http://localhost:8000/query?start_sec=1796112000&end_sec=1796115600&threshold=5&page_budget=0
