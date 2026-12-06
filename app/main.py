@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
@@ -50,6 +51,12 @@ def query(
 ) -> QueryResponse:
     if end_sec <= start_sec:
         raise HTTPException(status_code=400, detail="end_sec must be greater than start_sec")
+
+    # ``gt=0`` alone lets ``Infinity`` (and ``1e400``) through; a non-finite
+    # threshold would be echoed as an invalid JSON number.  It also makes
+    # "exceeds the threshold" meaningless, so reject it outright.
+    if not math.isfinite(threshold):
+        raise HTTPException(status_code=422, detail="threshold must be a finite number")
 
     # The manifests describe one frozen day per pier; reject windows that the
     # contiguous page coverage cannot answer rather than inventing values.

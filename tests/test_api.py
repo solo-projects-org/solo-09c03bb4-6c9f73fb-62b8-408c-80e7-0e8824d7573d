@@ -197,3 +197,223 @@ def test_budget_must_be_positive(client):
         params={"start_sec": start, "end_sec": end, "threshold": THRESHOLD, "page_budget": 0},
     )
     assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Non-finite peak values: NaN / +Infinity / -Infinity on verified pages.
+# ---------------------------------------------------------------------------
+
+WINDOW_HOUR_7 = (DAY_START + 7 * PAGE_SECONDS, DAY_START + 8 * PAGE_SECONDS)
+WINDOW_HOUR_8 = (DAY_START + 8 * PAGE_SECONDS, DAY_START + 9 * PAGE_SECONDS)
+WINDOW_HOUR_9 = (DAY_START + 9 * PAGE_SECONDS, DAY_START + 10 * PAGE_SECONDS)
+
+
+def _query(client, start, end, budget=10, threshold=THRESHOLD):
+    return client.get(
+        "/query",
+        params={
+            "start_sec": start,
+            "end_sec": end,
+            "threshold": threshold,
+            "page_budget": budget,
+        },
+    )
+
+
+def test_nan_is_missing_measurement_not_a_ruling_out(client):
+    # hour 7: left page_007 verifies (digest OK) but offset 20 is NaN, while
+    # right measures 7.2 there.  The old code compared NaN > 5 (false) and
+    # silently treated the second as ruled out.  It must stay suspect and be
+    # reported as a per-pier missing-measurement segment using page bound 10.
+    start, end = WINDOW_HOUR_7
+    response = _query(client, start, end)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "inconclusive"
+    assert body["confirmed"] is None
+    assert body["pages_opened"] == 2
+    assert body["budget_remaining"] == 8
+    outcomes = {(a["pier_id"], a["page_id"]): a["outcome"] for a in body["attempts"]}
+    assert outcomes == {("left", "page_007"): "opened", ("right", "page_007"): "opened"}
+
+    assert len(body["suspect_intervals"]) == 1
+    interval = body["suspect_intervals"][0]
+    assert interval["start_sec"] == start + 20
+    assert interval["end_sec"] == start + 21
+
+    missing = body["missing_measurement_intervals"]
+    assert len(missing) == 1
+    assert missing[0]["pier_id"] == "left"
+    assert missing[0]["start_sec"] == start + 20
+    assert missing[0]["end_sec"] == start + 21
+    assert missing[0]["pages"] == [
+        {
+            "page_id": "page_007",
+            "start_sec": start,
+            "end_sec": end,
+            "bound_used": 10.0,
+        }
+    ]
+    # The page itself is verified, so it is NOT listed as a whole-page gap.
+    assert body["unverified_pages"] == []
+
+
+def test_nan_second_is_absent_from_attempt_bound_but_attempt_stays_finite(client):
+    # left page_007 offset 0 is NaN and both bounds start at 10, so this page
+    # is the first attempt.  The attempt row must carry the finite bound in
+    # use (10.0), never the raw NaN.
+    start, _ = WINDOW_HOUR_7
+    body = _query(client, start, start + PAGE_SECONDS).json()
+    left = next(
+        a for a in body["attempts"]
+        if (a["pier_id"], a["page_id"]) == ("left", "page_007")
+    )
+    assert left["outcome"] == "opened"
+    assert left["bound_used"] == 10.0
+    assert body["status"] == "inconclusive"
+
+
+def test_non_finite_threshold_rejected(client):
+    start, end = WINDOW_FULL_HOUR_0
+    for threshold in ("Infinity", "inf", "1e400", "nan"):
+        response = client.get(
+            "/query",
+            params={
+                "start_sec": start,
+                "end_sec": end,
+                "threshold": threshold,
+                "page_budget": 1,
+            },
+        )
+        assert response.status_code == 422, threshold
+
+
+def test_infinity_never_confirms_but_finite_neighbour_seconds_do(client):
+    # hour 8: left page_008 verifies with +Infinity at offset 30 and a finite
+    # 8.8 at offset 31; right measures 9.9 / 8.9.  Infinity must never be a
+    # measured confirmation, so the earliest confirmed second is 31, using
+    # only the finite measured peaks.  Offset 30 is not reported as missing
+    # because a confirmed second ends the query before suspects are listed.
+    start, _ = WINDOW_HOUR_8
+    body = _query(client, start, start + PAGE_SECONDS).json()
+    assert body["status"] == "confirmed"
+    assert body["confirmed"]["second"] == start + 31
+    assert body["confirmed"]["left_peak"] == 8.8
+    assert body["confirmed"]["right_peak"] == 8.9
+    assert body["pages_opened"] == 2
+
+
+def test_single_second_infinite_is_never_confirmed(client):
+    # Query exactly the Infinity second: it is a missing measurement, so the
+    # window is inconclusive with left's bound (10) and finite right 9.9.
+    start, _ = WINDOW_HOUR_8
+    body = _query(client, start + 30, start + 31).json()
+    assert body["status"] == "inconclusive"
+    assert body["confirmed"] is None
+    assert body["pages_opened"] == 2
+    missing = body["missing_measurement_intervals"]
+    assert {m["pier_id"] for m in missing} == {"left"}
+    assert missing[0]["start_sec"] == start + 30
+    assert missing[0]["end_sec"] == start + 31
+
+
+def test_low_bound_still_rules_out_nan_and_negative_infinity(client):
+    # hour 9: left page_009 holds NaN / -Infinity at offsets 40/41, but its
+    # trusted bound is 3.5 <= 5.  The seconds are ruled out from the manifest
+    # bound alone, so zero pages are opened and nothing is listed.
+    start, end = WINDOW_HOUR_9
+    body = _query(client, start, end).json()
+    assert body["status"] == "not_happened"
+    assert body["pages_opened"] == 0
+    assert body["budget_remaining"] == 10
+    assert body["missing_measurement_intervals"] == []
+    assert body["suspect_intervals"] == []
+    assert body["unverified_pages"] == []
+
+
+def test_missing_pages_and_missing_measurements_are_listed_separately(client):
+    # Across hours 5-9 the response must keep whole-page gaps (page_005 /
+    # page_006 / page_007's unopened mates) in ``unverified_pages`` and the
+    # NaN/Infinity seconds in ``missing_measurement_intervals``, never mixing
+    # the two lists.  Use a budget too small to finish, then a budget that
+    # exhausts every attempt; both must stay separated.
+    start = DAY_START + 5 * PAGE_SECONDS
+    end = DAY_START + 10 * PAGE_SECONDS
+    body = _query(client, start, end, budget=6).json()
+    assert body["status"] == "inconclusive"
+    assert body["budget_remaining"] == 0
+    for ref in body["unverified_pages"]:
+        assert ref["state"] in {"not_attempted", "missing", "digest_mismatch", "read_error"}
+        assert ref["state"] != "opened"
+    for seg in body["missing_measurement_intervals"]:
+        # Only verified pages can produce per-second gaps.
+        assert seg["pier_id"] in {"left", "right"}
+        assert seg["start_sec"] < seg["end_sec"]
+        for page in seg["pages"]:
+            assert page["bound_used"] == 10.0
+            assert (page["start_sec"], page["end_sec"]) != (0, 0)
+
+
+
+# ---------------------------------------------------------------------------
+# Whole-day query and per-second semantics.
+# ---------------------------------------------------------------------------
+
+WINDOW_WHOLE_DAY = (DAY_START, DAY_START + 24 * PAGE_SECONDS)
+
+
+def test_whole_day_query_keeps_same_rules_and_budget(client):
+    # The whole-day query must use the same attempt loop: a threshold above
+    # every measured peak leaves one NaN second suspect after 7 attempts, and
+    # the remaining budget is still reported (not expanded per-day).
+    start, end = WINDOW_WHOLE_DAY
+    body = _query(client, start, end, budget=10, threshold=9.5).json()
+    assert body["status"] == "inconclusive"
+    assert body["pages_opened"] == 7
+    assert body["budget_remaining"] == 3
+    # Only the left NaN second (page_008 offset 30) is a missing measurement.
+    missing = body["missing_measurement_intervals"]
+    assert len(missing) == 1
+    assert missing[0]["pier_id"] == "left"
+    assert missing[0]["start_sec"] == start + 8 * PAGE_SECONDS + 30
+    assert missing[0]["end_sec"] == start + 8 * PAGE_SECONDS + 31
+    # Whole-page gaps are kept in their own list.
+    assert body["unverified_pages"] == []
+    suspects = body["suspect_intervals"]
+    assert len(suspects) == 1
+    assert suspects[0]["unverified_pages"] == []
+
+
+def test_whole_day_budget_still_bounded(client):
+    start, end = WINDOW_WHOLE_DAY
+    body = _query(client, start, end, budget=3, threshold=9.5).json()
+    assert body["pages_opened"] == 3
+    assert body["budget_remaining"] == 0
+    assert body["status"] == "inconclusive"
+
+
+def test_missing_measurement_uses_only_page_bound_for_that_second(client):
+    # Window [offset 29, offset 31) covers the normal second 29 and the
+    # Infinity second 30.  Left's measured peak at 29 rules the normal second
+    # out, while only the missing second 30 stays suspect and uses left's
+    # page bound 10.0.  That is exactly "bound for the missing second only".
+    start, _ = WINDOW_HOUR_8
+    body = _query(client, start + 29, start + 31).json()
+    assert body["status"] == "inconclusive"
+    assert body["confirmed"] is None
+    assert body["pages_opened"] == 2
+    suspects = body["suspect_intervals"]
+    assert len(suspects) == 1
+    assert suspects[0]["start_sec"] == start + 30
+    assert suspects[0]["end_sec"] == start + 31
+    missing = body["missing_measurement_intervals"]
+    assert len(missing) == 1
+    assert missing[0]["pier_id"] == "left"
+    assert (missing[0]["start_sec"], missing[0]["end_sec"]) == (start + 30, start + 31)
+    assert missing[0]["pages"][0]["bound_used"] == 10.0
+    # Widening the window by one second reaches the finite confirmed second.
+    body = _query(client, start + 29, start + 32).json()
+    assert body["status"] == "confirmed"
+    assert body["confirmed"]["second"] == start + 31
+    assert body["confirmed"]["left_peak"] == 8.8
+    assert body["confirmed"]["right_peak"] == 8.9

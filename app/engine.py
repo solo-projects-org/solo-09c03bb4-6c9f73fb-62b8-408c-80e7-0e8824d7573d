@@ -2,11 +2,15 @@
 
 Decision rules (per second ``t`` inside the half-open query window):
 
-* a *measured* peak exists only when the covering page has been opened and
-  its SHA-256 matched the freeze manifest;
-* otherwise the only usable value is the page's trusted ``max_peak`` bound;
-* co-exceedance is *confirmed* when both piers have measured peaks ``> t``;
-* it is *ruled out* when either pier's currently available value is ``<= t``;
+* a *measured* peak exists only when the covering page has been opened, its
+  SHA-256 matched the freeze manifest, and the value at that second is finite;
+* a verified page's ``NaN``/``Infinity`` seconds are *missing measurements*:
+  only those seconds fall back to the page's trusted ``max_peak`` bound, the
+  rest of the page keeps its measured peaks;
+* an unverified page (missing file, digest mismatch, read error, not opened)
+  uses its trusted bound for all of its seconds;
+* co-exceedance is *confirmed* when both piers have finite measured peaks ``> t``;
+* it is *ruled out* when either pier's measured value or bound in use is ``<= t``;
 * otherwise the second stays *suspect*.
 
 Each page-opening attempt (success, missing file or digest mismatch alike)
@@ -21,6 +25,8 @@ from dataclasses import dataclass
 from .manifest import PierStore
 from .models import (
     CoExceedance,
+    MissingMeasurementInterval,
+    MissingMeasurementPage,
     PageAttempt,
     QueryResponse,
     SuspectInterval,
@@ -85,16 +91,11 @@ def run_query(
         left_page = left_store.page_for_second(second)
         right_page = right_store.page_for_second(second)
         # Manifest pages continuously cover the whole day, so both exist.
-        left_measured = (
-            left_page.page.peaks[second - left_page.page.start_sec]
-            if left_page is not None and left_page.is_verified
-            else None
-        )
-        right_measured = (
-            right_page.page.peaks[second - right_page.page.start_sec]
-            if right_page is not None and right_page.is_verified
-            else None
-        )
+        # ``measured_at`` returns ``None`` for unverified pages and for
+        # NaN/Infinity seconds on verified pages; only finite measurements
+        # may ever confirm or exclude a second.
+        left_measured = left_page.measured_at(second) if left_page is not None else None
+        right_measured = right_page.measured_at(second) if right_page is not None else None
         return _SecondState(
             left_measured=left_measured,
             right_measured=right_measured,
@@ -205,6 +206,46 @@ def run_query(
     )
 
 
+def _missing_measurement_intervals(
+    stores: dict[str, PierStore], suspects: list[int]
+) -> list[MissingMeasurementInterval]:
+    """Per-pier merge of suspect seconds whose measurement is non-finite.
+
+    Only verified pages can appear here: the whole page passed its digest, but
+    some seconds hold ``NaN``/``Infinity`` and fall back to that page's bound.
+    These segments need second-level re-sampling, unlike whole unverified
+    pages which need re-archiving, so they are reported separately.
+    """
+    result: list[MissingMeasurementInterval] = []
+    for pier_id, store in stores.items():
+        missing_seconds: list[int] = []
+        for second in suspects:
+            page_state = store.page_for_second(second)
+            if page_state is not None and page_state.is_missing_measurement(second):
+                missing_seconds.append(second)
+        for interval in _merge_seconds(missing_seconds):
+            pages: dict[str, MissingMeasurementPage] = {}
+            for second in range(interval.start_sec, interval.end_sec):
+                page_state = store.page_for_second(second)
+                if page_state is None:
+                    continue
+                pages[page_state.record.page_id] = MissingMeasurementPage(
+                    page_id=page_state.record.page_id,
+                    start_sec=page_state.record.start_sec,
+                    end_sec=page_state.record.end_sec,
+                    bound_used=page_state.record.max_peak,
+                )
+            result.append(
+                MissingMeasurementInterval(
+                    pier_id=pier_id,
+                    start_sec=interval.start_sec,
+                    end_sec=interval.end_sec,
+                    pages=list(pages.values()),
+                )
+            )
+    return result
+
+
 def _build_response(
     status: str,
     stores: dict[str, PierStore],
@@ -265,6 +306,7 @@ def _build_response(
         confirmed=confirmed,
         suspect_intervals=suspect_intervals,
         unverified_pages=list(unverified.values()),
+        missing_measurement_intervals=_missing_measurement_intervals(stores, suspects or []),
         attempts=attempts,
         note=note,
     )

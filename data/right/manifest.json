@@ -61,25 +61,25 @@
     {
       "end_sec": 1796140800,
       "file": "page_007.json",
-      "max_peak": 3.5,
+      "max_peak": 10.0,
       "page_id": "page_007",
-      "sha256": "75d936e28b5c0719894211d7bbdef6374a531d19c5a4775d43c68385df82e0fb",
+      "sha256": "684cbfd21db7dfe34a17af74079d6c9cbd9260cc8ac9232c230f261a15e401d2",
       "start_sec": 1796137200
     },
     {
       "end_sec": 1796144400,
       "file": "page_008.json",
-      "max_peak": 3.5,
+      "max_peak": 10.0,
       "page_id": "page_008",
-      "sha256": "4340d48438d3b70a5e5976edfcba5594d67de61e9d1cb27dc713f9bf7e12e6e3",
+      "sha256": "c31ceabf00bd0b502394151d1807c94550a392e11b1dfe32abc50fbccfa9f4f2",
       "start_sec": 1796140800
     },
     {
       "end_sec": 1796148000,
       "file": "page_009.json",
-      "max_peak": 3.5,
+      "max_peak": 10.0,
       "page_id": "page_009",
-      "sha256": "88d8840e8666074e26a64d4c0f383dab05e8a52895885813077dff3cdf47d1a4",
+      "sha256": "e3098f6ae210ff01b664c873be7d764189bb0b92341929de9e88f982ffd4713d",
       "start_sec": 1796144400
     },
     {

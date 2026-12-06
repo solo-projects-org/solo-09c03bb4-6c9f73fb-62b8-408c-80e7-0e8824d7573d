@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
+
+from pydantic import ValidationError
 
 from . import config
 from .models import Manifest, ManifestPage, PageFile
@@ -29,14 +32,41 @@ class PageState:
     def is_verified(self) -> bool:
         return self.attempt == OPENED and self.page is not None
 
+    def measured_at(self, second: int) -> float | None:
+        """Finite measured peak for ``second``, or ``None`` when unusable.
+
+        A page can pass every integrity check and still carry ``NaN`` or
+        ``Infinity`` at individual seconds.  Such a value is not a measurement:
+        comparing it with the threshold would silently exclude the second
+        (``NaN > x`` is false) or confirm an infinite peak.  Those seconds are
+        therefore treated as missing measurements and fall back to the page
+        bound.  Unverified pages have no usable measurement at all.
+        """
+        if not self.is_verified or self.page is None:
+            return None
+        offset = second - self.page.start_sec
+        if offset < 0 or offset >= len(self.page.peaks):
+            return None
+        value = float(self.page.peaks[offset])
+        if not math.isfinite(value):
+            return None
+        return value
+
+    def is_missing_measurement(self, second: int) -> bool:
+        """True when the page is verified but this second's value is non-finite."""
+        return self.is_verified and self.measured_at(second) is None
+
     def value_at(self, second: int) -> float:
         """Best available value for ``second``.
 
-        Verified pages return the measured peak; anything else falls back to
-        the trusted upper bound recorded in the freeze manifest.
+        Verified pages return the measured peak for every second whose value
+        is finite; only the seconds carrying ``NaN``/``Infinity`` fall back to
+        the trusted upper bound.  Anything else (page not opened, missing file,
+        digest mismatch, read error) uses the bound for the whole page.
         """
-        if self.is_verified and self.page is not None:
-            return self.page.peaks[second - self.page.start_sec]
+        measured = self.measured_at(second)
+        if measured is not None:
+            return measured
         return self.record.max_peak
 
 
@@ -138,7 +168,13 @@ def load_pier(pier_id: str) -> PierStore:
         raw = path.read_bytes()
     except FileNotFoundError as exc:
         raise ManifestError(f"pier {pier_id}: manifest not found at {path}") from exc
-    manifest = Manifest.model_validate(json.loads(raw))
+    try:
+        manifest = Manifest.model_validate(json.loads(raw))
+    except (ValidationError, ValueError) as exc:
+        # Includes non-finite ``max_peak`` bounds: they cannot serve as a
+        # trusted fallback, so the whole manifest is rejected at startup
+        # rather than silently weakening every decision for that page.
+        raise ManifestError(f"pier {pier_id}: invalid manifest at {path}: {exc}") from exc
     _validate_continuity(manifest)
     pages = [PageState(record=rec) for rec in manifest.pages]
     return PierStore(pier_id=pier_id, manifest=manifest, pages=pages)

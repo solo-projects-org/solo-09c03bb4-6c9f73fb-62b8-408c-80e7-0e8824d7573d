@@ -18,8 +18,24 @@ GET http://localhost:8000/query?start_sec=1796130000&end_sec=1796133600&threshol
 ### 5. 缺页回退上界
 GET http://localhost:8000/query?start_sec=1796133600&end_sec=1796137200&threshold=5&page_budget=10
 
-### 6. 非法窗口（400）
+### 6. 正常实测：hour 8 偏移 31 两墩 8.8 / 8.9 → confirmed
+GET http://localhost:8000/query?start_sec=1796140800&end_sec=1796144400&threshold=5&page_budget=10
+
+### 7. 缺测（NaN）：单秒 07:00:20Z，left NaN、right 7.2 → inconclusive
+###    返回 missing_measurement_intervals（left，页上界 10.0）
+GET http://localhost:8000/query?start_sec=1796137220&end_sec=1796137221&threshold=5&page_budget=10
+
+### 8. 缺测（+Infinity）：left 无穷值不确认，回退上界 10.0，right 实测 9.9
+GET http://localhost:8000/query?start_sec=1796140830&end_sec=1796140831&threshold=5&page_budget=10
+
+### 9. 低上界排除缺测：left NaN / -Infinity 但页上界 3.5 ≤ 5 → not_happened
+GET http://localhost:8000/query?start_sec=1796148000&end_sec=1796151600&threshold=5&page_budget=10
+
+### 10. 非法窗口（400）
 GET http://localhost:8000/query?start_sec=1796112001&end_sec=1796112000&threshold=5&page_budget=1
 
-### 7. 预算非法（422）
+### 11. 预算非法（422）
 GET http://localhost:8000/query?start_sec=1796112000&end_sec=1796115600&threshold=5&page_budget=0
+
+### 12. 阈值非法（422，非有限）
+GET http://localhost:8000/query?start_sec=1796112000&end_sec=1796115600&threshold=Infinity&page_budget=1
